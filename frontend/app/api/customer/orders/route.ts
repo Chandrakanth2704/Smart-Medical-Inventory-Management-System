@@ -1,5 +1,6 @@
+
 import { NextRequest, NextResponse } from "next/server";
-import { ResultSetHeader, RowDataPacket } from "mysql2";
+import { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { z } from "zod";
 import { pool } from "@/lib/mysql";
 import { requireRole } from "@/lib/auth";
@@ -194,8 +195,8 @@ export async function POST(request: NextRequest) {
       ])
     );
 
-    // 3. Lock all non-expired stock batches for the requested medicines.
-    // Batches are ordered by expiry date for FEFO deduction.
+    // 3. Lock all non-expired stock batches.
+    // FEFO: earliest expiry date is deducted first.
 
     const [stockRows] = await connection.execute<StockBatchRow[]>(
       `SELECT
@@ -223,7 +224,7 @@ export async function POST(request: NextRequest) {
       stockMap.get(medicineId)!.push(stock);
     }
 
-    // 4. Validate every medicine and calculate the subtotal.
+    // 4. Validate medicines and calculate subtotal.
 
     let subtotalPaise = 0;
 
@@ -305,22 +306,26 @@ export async function POST(request: NextRequest) {
 
     const orderId = orderResult.insertId;
 
-    // 7. Insert order items and deduct stock using FEFO.
+    // 7. Insert order items, deduct stock using FEFO,
+    // and save the exact stock-batch allocations.
 
     for (const item of items) {
       const medicine = medicineMap.get(item.medicineId)!;
 
-      await connection.execute(
-        `INSERT INTO customer_order_items
-          (OrderID, MedicineID, Quantity, UnitPrice, Discount)
-         VALUES (?, ?, ?, ?, 0)`,
-        [
-          orderId,
-          medicine.MedicineID,
-          item.quantity,
-          medicine.SellingPrice,
-        ]
-      );
+      const [itemResult] =
+        await connection.execute<ResultSetHeader>(
+          `INSERT INTO customer_order_items
+            (OrderID, MedicineID, Quantity, UnitPrice, Discount)
+           VALUES (?, ?, ?, ?, 0)`,
+          [
+            orderId,
+            medicine.MedicineID,
+            item.quantity,
+            medicine.SellingPrice,
+          ]
+        );
+
+      const orderItemId = itemResult.insertId;
 
       let remainingQuantity = item.quantity;
       const batches = stockMap.get(item.medicineId) ?? [];
@@ -360,6 +365,22 @@ export async function POST(request: NextRequest) {
           );
         }
 
+        // Record the exact batch and quantity deducted.
+
+        await connection.execute<ResultSetHeader>(
+          `INSERT INTO customer_order_stock_allocations
+            (OrderItemID, StockID, Quantity)
+           VALUES (?, ?, ?)`,
+          [
+            orderItemId,
+            batch.StockID,
+            deduction,
+          ]
+        );
+
+        // Update the in-memory quantity for consistency.
+
+        batch.Quantity = batchQuantity - deduction;
         remainingQuantity -= deduction;
       }
 
@@ -370,7 +391,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 8. Commit the order and stock changes together.
+    // 8. Commit the order, allocations and stock changes together.
 
     await connection.commit();
     transactionStarted = false;
@@ -460,7 +481,7 @@ export async function GET() {
       );
     }
 
-    // 2. Retrieve customer orders and their medicine details.
+    // 2. Retrieve customer orders and medicine details.
 
     const [rows] = await connection.execute<OrderHistoryRow[]>(
       `SELECT
@@ -528,8 +549,6 @@ export async function GET() {
 
       const order = orderMap.get(orderId);
 
-      // An order may have no items, so check for NULL.
-
       if (row.OrderItemID !== null) {
         const itemTotal = Number(row.TotalPrice);
 
@@ -574,7 +593,7 @@ export async function GET() {
       return order;
     });
 
-    // 5. Return the customer's order history.
+    // 5. Return customer order history.
 
     return NextResponse.json(
       {

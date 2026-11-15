@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -10,9 +11,13 @@ import {
   Users,
   Eye,
   X,
-  Filter,
   Trash2,
   RefreshCw,
+  ArrowLeft,
+  ArrowRight,
+  UserRound,
+  CheckCircle2,
+  Phone,
 } from "lucide-react";
 
 type PaymentMode = "CASH" | "CARD" | "UPI" | "BANK";
@@ -21,17 +26,12 @@ type Sale = {
   id: number;
   invoice: string;
   customer: string;
+  customerPhone: string | null;
   date: string;
   items: number;
   quantity: number;
   amount: number;
   paymentMode: PaymentMode;
-};
-
-type Customer = {
-  id: string;
-  name: string;
-  type: "REGULAR" | "WALK_IN";
 };
 
 type StockItem = {
@@ -53,14 +53,25 @@ type SaleItem = {
 
 type SalesResponse = {
   sales: Sale[];
-  customers: Customer[];
   stock: StockItem[];
   message?: string;
 };
 
+type CustomerLookupResponse = {
+  found: boolean;
+  customer: {
+    name: string;
+    phone: string;
+  } | null;
+  message?: string;
+};
+
+type CustomerStep = "verification" | "sale";
+
 function getLocalDate() {
   const date = new Date();
   const offset = date.getTimezoneOffset();
+
   return new Date(date.getTime() - offset * 60000)
     .toISOString()
     .slice(0, 10);
@@ -77,22 +88,41 @@ function formatPaymentMode(mode: PaymentMode) {
   return labels[mode];
 }
 
+function normalizePhone(phone: string) {
+  return phone.replace(/[\s()-]/g, "");
+}
+
+function isValidLookupPhone(phone: string) {
+  return /^\+?[1-9]\d{9,14}$/.test(phone);
+}
+
 export default function SalesPage() {
   const [sales, setSales] = useState<Sale[]>([]);
-  const [customers, setCustomers] = useState<Customer[]>([]);
   const [stock, setStock] = useState<StockItem[]>([]);
-
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [pageError, setPageError] = useState("");
-
   const [search, setSearch] = useState("");
+
   const [modalOpen, setModalOpen] = useState(false);
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
 
-  const [customerId, setCustomerId] = useState("");
+  // Customer verification
+  const [customerStep, setCustomerStep] =
+    useState<CustomerStep>("verification");
+
+  const [customerName, setCustomerName] = useState("");
+  const [customerPhone, setCustomerPhone] = useState("");
+  const [customerFound, setCustomerFound] = useState(false);
+  const [customerVerified, setCustomerVerified] = useState(false);
+  const [customerLookupLoading, setCustomerLookupLoading] =
+    useState(false);
+  const [customerLookupError, setCustomerLookupError] = useState("");
+
+  // Sale details
   const [saleDate, setSaleDate] = useState(getLocalDate());
-  const [paymentMode, setPaymentMode] = useState<PaymentMode>("UPI");
+  const [paymentMode, setPaymentMode] =
+    useState<PaymentMode>("UPI");
 
   const [items, setItems] = useState<SaleItem[]>([
     { stockId: "", quantity: 1, discount: 0 },
@@ -117,7 +147,6 @@ export default function SalesPage() {
       }
 
       setSales(data.sales || []);
-      setCustomers(data.customers || []);
       setStock(data.stock || []);
     } catch (error) {
       setPageError(
@@ -173,11 +202,115 @@ export default function SalesPage() {
   }, 0);
 
   function resetForm() {
-    setCustomerId("");
+    setCustomerStep("verification");
+
+    setCustomerName("");
+    setCustomerPhone("");
+    setCustomerFound(false);
+    setCustomerVerified(false);
+    setCustomerLookupLoading(false);
+    setCustomerLookupError("");
+
     setSaleDate(getLocalDate());
     setPaymentMode("UPI");
     setItems([{ stockId: "", quantity: 1, discount: 0 }]);
+
     setMessage("");
+  }
+
+  function handleCustomerPhoneChange(value: string) {
+    setCustomerPhone(value);
+
+    // Changing the number requires a fresh verification.
+    setCustomerName("");
+    setCustomerFound(false);
+    setCustomerVerified(false);
+    setCustomerLookupError("");
+  }
+
+  async function verifyCustomer() {
+    setCustomerLookupError("");
+    setCustomerName("");
+    setCustomerFound(false);
+    setCustomerVerified(false);
+
+    const normalizedPhone = normalizePhone(customerPhone);
+
+    if (!normalizedPhone) {
+      setCustomerLookupError("Please enter the customer mobile number.");
+      return;
+    }
+
+    if (!isValidLookupPhone(normalizedPhone)) {
+      setCustomerLookupError(
+        "Enter a valid mobile number (10–15 digits)."
+      );
+      return;
+    }
+
+    try {
+      setCustomerLookupLoading(true);
+
+      const response = await fetch(
+        `/api/sales?phone=${encodeURIComponent(normalizedPhone)}`,
+        {
+          method: "GET",
+          cache: "no-store",
+        }
+      );
+
+      const data: CustomerLookupResponse = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || "Unable to verify customer."
+        );
+      }
+
+      setCustomerPhone(normalizedPhone);
+
+      if (data.found && data.customer) {
+        setCustomerName(data.customer.name);
+        setCustomerPhone(data.customer.phone);
+        setCustomerFound(true);
+      } else {
+        setCustomerFound(false);
+        setCustomerName("");
+      }
+
+      setCustomerVerified(true);
+    } catch (error) {
+      setCustomerLookupError(
+        error instanceof Error
+          ? error.message
+          : "Customer verification failed."
+      );
+    } finally {
+      setCustomerLookupLoading(false);
+    }
+  }
+
+  function continueToSale() {
+    if (!customerVerified) {
+      setCustomerLookupError("Please verify the customer first.");
+      return;
+    }
+
+    if (!customerName.trim()) {
+      setCustomerLookupError("Please enter the customer name.");
+      return;
+    }
+
+    if (customerName.trim().length > 150) {
+      setCustomerLookupError(
+        "Customer name cannot exceed 150 characters."
+      );
+      return;
+    }
+
+    setCustomerLookupError("");
+    setMessage("");
+    setCustomerStep("sale");
   }
 
   function updateItem(
@@ -205,6 +338,23 @@ export default function SalesPage() {
 
   async function saveSale() {
     setMessage("");
+
+    if (!customerVerified || !customerName.trim()) {
+      setMessage("Please verify the customer details first.");
+      setCustomerStep("verification");
+      return;
+    }
+
+    if (customerName.trim().length > 150) {
+      setMessage("Customer name cannot exceed 150 characters.");
+      return;
+    }
+
+    if (!customerPhone.trim()) {
+      setMessage("Customer mobile number is required.");
+      setCustomerStep("verification");
+      return;
+    }
 
     if (!saleDate) {
       setMessage("Please select a sale date.");
@@ -294,7 +444,8 @@ export default function SalesPage() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          customerId: customerId ? Number(customerId) : null,
+          customerName: customerName.trim(),
+          customerPhone: normalizePhone(customerPhone),
           saleDate,
           paymentMode,
           items: items.map((item) => ({
@@ -328,7 +479,6 @@ export default function SalesPage() {
 
   return (
     <div className="mx-auto max-w-[1500px] space-y-6">
-      {/* Page heading */}
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
           <p className="text-sm text-slate-500">
@@ -373,6 +523,7 @@ export default function SalesPage() {
       {pageError && (
         <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
           {pageError}
+
           <button
             onClick={loadSalesData}
             className="ml-2 font-semibold underline"
@@ -382,7 +533,6 @@ export default function SalesPage() {
         </div>
       )}
 
-      {/* Summary cards */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {[
           {
@@ -448,7 +598,6 @@ export default function SalesPage() {
         })}
       </section>
 
-      {/* Sales register */}
       <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
         <div className="flex flex-col justify-between gap-4 border-b border-slate-100 p-5 lg:flex-row lg:items-center">
           <div>
@@ -571,7 +720,6 @@ export default function SalesPage() {
         </div>
       </section>
 
-      {/* New sale modal */}
       {modalOpen && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-4">
           <div className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
@@ -582,12 +730,17 @@ export default function SalesPage() {
                 </h2>
 
                 <p className="mt-1 text-xs text-slate-500">
-                  Select a customer and add medicine batches to the invoice.
+                  {customerStep === "verification"
+                    ? "Verify the customer before creating a sale."
+                    : "Add medicine batches and complete the invoice."}
                 </p>
               </div>
 
               <button
-                onClick={() => setModalOpen(false)}
+                onClick={() => {
+                  setModalOpen(false);
+                  resetForm();
+                }}
                 aria-label="Close"
                 className="rounded-lg p-2 text-slate-500 hover:bg-slate-100"
               >
@@ -595,277 +748,457 @@ export default function SalesPage() {
               </button>
             </div>
 
-            <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <label className="block">
-                <span className="text-sm font-medium text-slate-700">
-                  Customer
-                </span>
+            {/* STEP 1: CUSTOMER VERIFICATION */}
+            {customerStep === "verification" && (
+              <div className="mt-7">
+                <div className="mb-6 flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-blue-50 text-blue-600">
+                    <Phone size={20} />
+                  </div>
 
-                <select
-                  value={customerId}
-                  onChange={(e) => setCustomerId(e.target.value)}
-                  className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-blue-400"
-                >
-                  <option value="">Walk-in Customer</option>
+                  <div>
+                    <h3 className="font-semibold text-slate-800">
+                      Customer Verification
+                    </h3>
 
-                  {customers.map((customer) => (
-                    <option
-                      key={customer.id}
-                      value={customer.id}
-                    >
-                      {customer.name}
-                      {customer.type === "WALK_IN"
-                        ? " (Walk-in)"
-                        : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="block">
-                <span className="text-sm font-medium text-slate-700">
-                  Sale Date
-                </span>
-
-                <input
-                  type="date"
-                  value={saleDate}
-                  max={getLocalDate()}
-                  onChange={(e) => setSaleDate(e.target.value)}
-                  className="mt-2 w-full rounded-lg border border-slate-200 px-4 py-3 text-sm outline-none focus:border-blue-400"
-                />
-              </label>
-
-              <label className="block sm:col-span-2">
-                <span className="text-sm font-medium text-slate-700">
-                  Payment Mode
-                </span>
-
-                <select
-                  value={paymentMode}
-                  onChange={(e) =>
-                    setPaymentMode(e.target.value as PaymentMode)
-                  }
-                  className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-blue-400"
-                >
-                  <option value="UPI">UPI</option>
-                  <option value="CASH">Cash</option>
-                  <option value="CARD">Card</option>
-                  <option value="BANK">Bank Transfer</option>
-                </select>
-              </label>
-            </div>
-
-            <div className="mt-7 flex items-center justify-between">
-              <h3 className="font-bold text-slate-800">
-                Medicine Items
-              </h3>
-
-              <button
-                onClick={addItem}
-                className="flex items-center gap-2 rounded-lg border border-blue-200 px-3 py-2 text-xs font-semibold text-blue-600 hover:bg-blue-50"
-              >
-                <Plus size={15} />
-                Add Medicine
-              </button>
-            </div>
-
-            <div className="mt-4 space-y-4">
-              {items.map((item, index) => {
-                const selectedStock = stock.find(
-                  (entry) => entry.stockId === item.stockId
-                );
-
-                return (
-                  <div
-                    key={index}
-                    className="rounded-xl border border-slate-200 p-4"
-                  >
-                    <div className="mb-3 flex items-center justify-between">
-                      <p className="text-sm font-semibold text-slate-700">
-                        Item {index + 1}
-                      </p>
-
-                      {items.length > 1 && (
-                        <button
-                          onClick={() => removeItem(index)}
-                          className="flex items-center gap-1 text-xs font-medium text-red-500 hover:text-red-700"
-                        >
-                          <Trash2 size={14} />
-                          Remove
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                      <label className="block sm:col-span-2">
-                        <span className="text-xs font-medium text-slate-600">
-                          Medicine / Batch
-                        </span>
-
-                        <select
-                          value={item.stockId}
-                          onChange={(e) =>
-                            updateItem(
-                              index,
-                              "stockId",
-                              e.target.value
-                            )
-                          }
-                          className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm"
-                        >
-                          <option value="">
-                            Select medicine batch
-                          </option>
-
-                          {stock.map((entry) => (
-                            <option
-                              key={entry.stockId}
-                              value={entry.stockId}
-                            >
-                              {entry.name}
-                              {entry.strength
-                                ? ` ${entry.strength}`
-                                : ""}
-                              {" — "}
-                              Batch: {entry.batch}
-                              {" — "}
-                              Stock: {entry.stock}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
-                      {selectedStock && (
-                        <div className="rounded-lg bg-blue-50 p-3 text-xs text-blue-700 sm:col-span-2">
-                          <div className="grid grid-cols-2 gap-2">
-                            <p>
-                              <strong>Batch:</strong>{" "}
-                              {selectedStock.batch}
-                            </p>
-
-                            <p>
-                              <strong>Expiry:</strong>{" "}
-                              {selectedStock.expiryDate}
-                            </p>
-
-                            <p>
-                              <strong>Available:</strong>{" "}
-                              {selectedStock.stock}
-                            </p>
-
-                            <p>
-                              <strong>Price:</strong> ₹
-                              {selectedStock.price.toFixed(2)}
-                            </p>
-                          </div>
-                        </div>
-                      )}
-
-                      <label className="block">
-                        <span className="text-xs font-medium text-slate-600">
-                          Quantity
-                        </span>
-
-                        <input
-                          type="number"
-                          min="1"
-                          max={selectedStock?.stock ?? undefined}
-                          step="1"
-                          value={item.quantity}
-                          onChange={(e) =>
-                            updateItem(
-                              index,
-                              "quantity",
-                              Number(e.target.value)
-                            )
-                          }
-                          className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm"
-                        />
-                      </label>
-
-                      <label className="block">
-                        <span className="text-xs font-medium text-slate-600">
-                          Discount (₹)
-                        </span>
-
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          value={item.discount}
-                          onChange={(e) =>
-                            updateItem(
-                              index,
-                              "discount",
-                              Number(e.target.value)
-                            )
-                          }
-                          className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm"
-                        />
-                      </label>
-                    </div>
-
-                    <p className="mt-3 text-right text-sm font-semibold text-slate-700">
-                      Item Total: ₹
-                      {selectedStock
-                        ? Math.max(
-                            0,
-                            selectedStock.price * item.quantity -
-                              item.discount
-                          ).toLocaleString("en-IN", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 2,
-                          })
-                        : "0.00"}
+                    <p className="text-xs text-slate-500">
+                      Enter the mobile number to check customer records.
                     </p>
                   </div>
-                );
-              })}
-            </div>
+                </div>
 
-            <div className="mt-5 flex justify-between rounded-xl bg-blue-50 p-4">
-              <span className="font-semibold text-slate-700">
-                Sale Total
-              </span>
+                <label className="block">
+                  <span className="text-sm font-medium text-slate-700">
+                    Customer Mobile Number
+                  </span>
 
-              <span className="text-xl font-bold text-blue-700">
-                ₹
-                {saleTotal.toLocaleString("en-IN", {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}
-              </span>
-            </div>
+                  <input
+                    type="tel"
+                    value={customerPhone}
+                    onChange={(e) =>
+                      handleCustomerPhoneChange(e.target.value)
+                    }
+                    placeholder="Enter customer mobile number"
+                    maxLength={20}
+                    autoComplete="tel"
+                    inputMode="tel"
+                    className="mt-2 w-full rounded-lg border border-slate-200 px-4 py-3 text-sm outline-none focus:border-blue-400"
+                  />
+                </label>
 
-            {message && (
-              <p className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-600">
-                {message}
-              </p>
+                <button
+                  onClick={verifyCustomer}
+                  disabled={customerLookupLoading}
+                  className="mt-4 flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {customerLookupLoading ? (
+                    <>
+                      <RefreshCw size={17} className="animate-spin" />
+                      Verifying Customer...
+                    </>
+                  ) : (
+                    <>
+                      <Search size={17} />
+                      Verify Customer
+                    </>
+                  )}
+                </button>
+
+                {customerLookupError && (
+                  <p className="mt-3 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-600">
+                    {customerLookupError}
+                  </p>
+                )}
+
+                {/* EXISTING CUSTOMER */}
+                {customerVerified && customerFound && (
+                  <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 p-5">
+                    <div className="flex items-center gap-2 text-emerald-700">
+                      <CheckCircle2 size={20} />
+
+                      <span className="text-sm font-semibold">
+                        Existing Customer Found
+                      </span>
+                    </div>
+
+                    <div className="mt-4 flex items-center gap-3">
+                      <div className="flex h-11 w-11 items-center justify-center rounded-full bg-white text-emerald-600">
+                        <UserRound size={22} />
+                      </div>
+
+                      <div>
+                        <p className="text-xs text-emerald-700">
+                          Customer Name
+                        </p>
+
+                        <p className="text-base font-bold text-slate-800">
+                          {customerName}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 border-t border-emerald-200 pt-3">
+                      <p className="text-xs text-emerald-700">
+                        Mobile Number
+                      </p>
+
+                      <p className="mt-1 text-sm font-semibold text-slate-800">
+                        {customerPhone}
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {/* NEW CUSTOMER */}
+                {customerVerified && !customerFound && (
+                  <div className="mt-5 rounded-xl border border-amber-200 bg-amber-50 p-5">
+                    <div className="flex items-center gap-2 text-amber-700">
+                      <UserRound size={20} />
+
+                      <span className="text-sm font-semibold">
+                        New Customer
+                      </span>
+                    </div>
+
+                    <p className="mt-2 text-xs text-amber-700">
+                      No existing customer was found with this mobile
+                      number. Please enter the customer's name.
+                    </p>
+
+                    <label className="mt-4 block">
+                      <span className="text-sm font-medium text-slate-700">
+                        Customer Name
+                      </span>
+
+                      <input
+                        type="text"
+                        value={customerName}
+                        onChange={(e) =>
+                          setCustomerName(e.target.value)
+                        }
+                        placeholder="Enter customer name"
+                        maxLength={150}
+                        autoComplete="name"
+                        className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-blue-400"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {customerVerified && (
+                  <button
+                    onClick={continueToSale}
+                    disabled={
+                      !customerName.trim() ||
+                      customerName.trim().length > 150
+                    }
+                    className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    Continue to Sale
+                    <ArrowRight size={17} />
+                  </button>
+                )}
+              </div>
             )}
 
-            <div className="mt-6 flex justify-end gap-3">
-              <button
-                onClick={() => setModalOpen(false)}
-                disabled={saving}
-                className="rounded-lg border border-slate-200 px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-              >
-                Cancel
-              </button>
+            {/* STEP 2: SALE DETAILS */}
+            {customerStep === "sale" && (
+              <>
+                <div className="mt-5 flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+                  <div className="flex items-center gap-3">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-full bg-white text-emerald-600">
+                      <CheckCircle2 size={20} />
+                    </div>
 
-              <button
-                onClick={saveSale}
-                disabled={saving || loading || stock.length === 0}
-                className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {saving ? "Processing..." : "Complete Sale"}
-              </button>
-            </div>
+                    <div>
+                      <p className="text-xs text-emerald-700">
+                        Customer Verified
+                      </p>
+
+                      <p className="font-semibold text-slate-800">
+                        {customerName}
+                      </p>
+
+                      <p className="text-xs text-slate-600">
+                        {customerPhone}
+                      </p>
+                    </div>
+                  </div>
+
+                  <button
+                    onClick={() => {
+                      setCustomerStep("verification");
+                      setMessage("");
+                    }}
+                    className="text-xs font-semibold text-blue-600 hover:text-blue-800"
+                  >
+                    Change
+                  </button>
+                </div>
+
+                <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <label className="block">
+                    <span className="text-sm font-medium text-slate-700">
+                      Sale Date
+                    </span>
+
+                    <input
+                      type="date"
+                      value={saleDate}
+                      max={getLocalDate()}
+                      onChange={(e) => setSaleDate(e.target.value)}
+                      className="mt-2 w-full rounded-lg border border-slate-200 px-4 py-3 text-sm outline-none focus:border-blue-400"
+                    />
+                  </label>
+
+                  <label className="block">
+                    <span className="text-sm font-medium text-slate-700">
+                      Payment Mode
+                    </span>
+
+                    <select
+                      value={paymentMode}
+                      onChange={(e) =>
+                        setPaymentMode(e.target.value as PaymentMode)
+                      }
+                      className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-blue-400"
+                    >
+                      <option value="UPI">UPI</option>
+                      <option value="CASH">Cash</option>
+                      <option value="CARD">Card</option>
+                      <option value="BANK">Bank Transfer</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="mt-7 flex items-center justify-between">
+                  <h3 className="font-bold text-slate-800">
+                    Medicine Items
+                  </h3>
+
+                  <button
+                    onClick={addItem}
+                    className="flex items-center gap-2 rounded-lg border border-blue-200 px-3 py-2 text-xs font-semibold text-blue-600 hover:bg-blue-50"
+                  >
+                    <Plus size={15} />
+                    Add Medicine
+                  </button>
+                </div>
+
+                <div className="mt-4 space-y-4">
+                  {items.map((item, index) => {
+                    const selectedStock = stock.find(
+                      (entry) => entry.stockId === item.stockId
+                    );
+
+                    return (
+                      <div
+                        key={index}
+                        className="rounded-xl border border-slate-200 p-4"
+                      >
+                        <div className="mb-3 flex items-center justify-between">
+                          <p className="text-sm font-semibold text-slate-700">
+                            Item {index + 1}
+                          </p>
+
+                          {items.length > 1 && (
+                            <button
+                              onClick={() => removeItem(index)}
+                              className="flex items-center gap-1 text-xs font-medium text-red-500 hover:text-red-700"
+                            >
+                              <Trash2 size={14} />
+                              Remove
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <label className="block sm:col-span-2">
+                            <span className="text-xs font-medium text-slate-600">
+                              Medicine / Batch
+                            </span>
+
+                            <select
+                              value={item.stockId}
+                              onChange={(e) =>
+                                updateItem(
+                                  index,
+                                  "stockId",
+                                  e.target.value
+                                )
+                              }
+                              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm"
+                            >
+                              <option value="">
+                                Select medicine batch
+                              </option>
+
+                              {stock.map((entry) => (
+                                <option
+                                  key={entry.stockId}
+                                  value={entry.stockId}
+                                >
+                                  {entry.name}
+                                  {entry.strength
+                                    ? ` ${entry.strength}`
+                                    : ""}
+                                  {" — "}
+                                  Batch: {entry.batch}
+                                  {" — "}
+                                  Stock: {entry.stock}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+
+                          {selectedStock && (
+                            <div className="rounded-lg bg-blue-50 p-3 text-xs text-blue-700 sm:col-span-2">
+                              <div className="grid grid-cols-2 gap-2">
+                                <p>
+                                  <strong>Batch:</strong>{" "}
+                                  {selectedStock.batch}
+                                </p>
+
+                                <p>
+                                  <strong>Expiry:</strong>{" "}
+                                  {selectedStock.expiryDate}
+                                </p>
+
+                                <p>
+                                  <strong>Available:</strong>{" "}
+                                  {selectedStock.stock}
+                                </p>
+
+                                <p>
+                                  <strong>Price:</strong> ₹
+                                  {selectedStock.price.toFixed(2)}
+                                </p>
+                              </div>
+                            </div>
+                          )}
+
+                          <label className="block">
+                            <span className="text-xs font-medium text-slate-600">
+                              Quantity
+                            </span>
+
+                            <input
+                              type="number"
+                              min="1"
+                              max={selectedStock?.stock ?? undefined}
+                              step="1"
+                              value={item.quantity}
+                              onChange={(e) =>
+                                updateItem(
+                                  index,
+                                  "quantity",
+                                  Number(e.target.value)
+                                )
+                              }
+                              className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm"
+                            />
+                          </label>
+
+                          <label className="block">
+                            <span className="text-xs font-medium text-slate-600">
+                              Discount (₹)
+                            </span>
+
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              value={item.discount}
+                              onChange={(e) =>
+                                updateItem(
+                                  index,
+                                  "discount",
+                                  Number(e.target.value)
+                                )
+                              }
+                              className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm"
+                            />
+                          </label>
+                        </div>
+
+                        <p className="mt-3 text-right text-sm font-semibold text-slate-700">
+                          Item Total: ₹
+                          {selectedStock
+                            ? Math.max(
+                                0,
+                                selectedStock.price * item.quantity -
+                                  item.discount
+                              ).toLocaleString("en-IN", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })
+                            : "0.00"}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-5 flex justify-between rounded-xl bg-blue-50 p-4">
+                  <span className="font-semibold text-slate-700">
+                    Sale Total
+                  </span>
+
+                  <span className="text-xl font-bold text-blue-700">
+                    ₹
+                    {saleTotal.toLocaleString("en-IN", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
+                </div>
+
+                {message && (
+                  <p className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-600">
+                    {message}
+                  </p>
+                )}
+
+                <div className="mt-6 flex flex-col-reverse justify-between gap-3 sm:flex-row">
+                  <button
+                    onClick={() => {
+                      setCustomerStep("verification");
+                      setMessage("");
+                    }}
+                    disabled={saving}
+                    className="flex items-center justify-center gap-2 rounded-lg border border-slate-200 px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <ArrowLeft size={16} />
+                    Back
+                  </button>
+
+                  <div className="flex justify-end gap-3">
+                    <button
+                      onClick={() => {
+                        setModalOpen(false);
+                        resetForm();
+                      }}
+                      disabled={saving}
+                      className="rounded-lg border border-slate-200 px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+
+                    <button
+                      onClick={saveSale}
+                      disabled={saving || loading || stock.length === 0}
+                      className="rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {saving ? "Processing..." : "Complete Sale"}
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
 
-      {/* Sale details modal */}
       {selectedSale && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/40 p-4">
           <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
@@ -886,6 +1219,7 @@ export default function SalesPage() {
             <div className="mt-5 space-y-4 text-sm">
               <div className="flex justify-between gap-4">
                 <span className="text-slate-500">Invoice</span>
+
                 <span className="font-semibold text-slate-800">
                   {selectedSale.invoice}
                 </span>
@@ -893,13 +1227,23 @@ export default function SalesPage() {
 
               <div className="flex justify-between gap-4">
                 <span className="text-slate-500">Customer</span>
+
                 <span className="font-semibold text-slate-800">
                   {selectedSale.customer}
                 </span>
               </div>
 
               <div className="flex justify-between gap-4">
+                <span className="text-slate-500">Mobile Number</span>
+
+                <span className="font-semibold text-slate-800">
+                  {selectedSale.customerPhone || "Not provided"}
+                </span>
+              </div>
+
+              <div className="flex justify-between gap-4">
                 <span className="text-slate-500">Sale Date</span>
+
                 <span className="font-semibold text-slate-800">
                   {selectedSale.date}
                 </span>
@@ -907,6 +1251,7 @@ export default function SalesPage() {
 
               <div className="flex justify-between gap-4">
                 <span className="text-slate-500">Items</span>
+
                 <span className="font-semibold text-slate-800">
                   {selectedSale.items}
                 </span>
@@ -914,6 +1259,7 @@ export default function SalesPage() {
 
               <div className="flex justify-between gap-4">
                 <span className="text-slate-500">Quantity</span>
+
                 <span className="font-semibold text-slate-800">
                   {selectedSale.quantity}
                 </span>
@@ -921,6 +1267,7 @@ export default function SalesPage() {
 
               <div className="flex justify-between gap-4">
                 <span className="text-slate-500">Payment</span>
+
                 <span className="font-semibold text-slate-800">
                   {formatPaymentMode(selectedSale.paymentMode)}
                 </span>
@@ -928,6 +1275,7 @@ export default function SalesPage() {
 
               <div className="flex justify-between gap-4 border-t border-slate-100 pt-4">
                 <span className="text-slate-500">Total Amount</span>
+
                 <span className="text-lg font-bold text-blue-700">
                   ₹
                   {selectedSale.amount.toLocaleString("en-IN", {

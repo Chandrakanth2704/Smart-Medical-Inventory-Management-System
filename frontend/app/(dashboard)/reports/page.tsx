@@ -66,7 +66,8 @@ type ReportResponse = {
     totalUnits: number;
     lowStockMedicines: number;
     outOfStockMedicines: number;
-    expiredBatches: number;
+    expiredMedicines: number;
+    expiringMedicines: number;
   };
   message?: string;
 };
@@ -91,7 +92,8 @@ const emptyReport: ReportResponse = {
     totalUnits: 0,
     lowStockMedicines: 0,
     outOfStockMedicines: 0,
-    expiredBatches: 0,
+    expiredMedicines: 0,
+    expiringMedicines: 0,
   },
 };
 
@@ -188,7 +190,7 @@ export default function ReportsPage() {
   }, [report.recentTransactions, reportType]);
 
   // Only medicine counts are included in this chart.
-  // Expired batches are displayed separately in Inventory Insights.
+  // Expired medicines are displayed separately in Inventory Insights.
   const inventoryChartData = useMemo(
     () =>
       report.inventoryData.filter(
@@ -630,7 +632,7 @@ export default function ReportsPage() {
             </h2>
 
             <p className="mt-1 text-xs text-slate-500">
-              Items that require attention
+              Medicines that require attention
             </p>
           </div>
 
@@ -638,24 +640,48 @@ export default function ReportsPage() {
             <InsightRow
               icon={<AlertTriangle size={19} />}
               title="Low Stock Medicines"
-              description={`${formatNumber(insights.lowStockMedicines)} medicines are at or below reorder level.`}
-              value={loading ? "..." : formatNumber(insights.lowStockMedicines)}
+              description={`${formatNumber(insights.lowStockMedicines)} active medicines have combined stock at or below their reorder level.`}
+              value={
+                loading
+                  ? "..."
+                  : formatNumber(insights.lowStockMedicines)
+              }
               color="orange"
             />
 
             <InsightRow
               icon={<Package size={19} />}
-              title="Out of Stock"
-              description={`${formatNumber(insights.outOfStockMedicines)} active medicines currently have zero stock.`}
-              value={loading ? "..." : formatNumber(insights.outOfStockMedicines)}
+              title="Out-of-Stock Medicines"
+              description={`${formatNumber(insights.outOfStockMedicines)} active medicines currently have zero combined stock.`}
+              value={
+                loading
+                  ? "..."
+                  : formatNumber(insights.outOfStockMedicines)
+              }
               color="red"
             />
 
             <InsightRow
+              icon={<CalendarDays size={19} />}
+              title="Expiring Within 90 Days"
+              description={`${formatNumber(insights.expiringMedicines)} active medicines have at least one batch expiring within the next 90 days.`}
+              value={
+                loading
+                  ? "..."
+                  : formatNumber(insights.expiringMedicines)
+              }
+              color="orange"
+            />
+
+            <InsightRow
               icon={<Boxes size={19} />}
-              title="Expired Batches"
-              description={`${formatNumber(insights.expiredBatches)} expired batches have remaining quantity.`}
-              value={loading ? "..." : formatNumber(insights.expiredBatches)}
+              title="Expired Medicines"
+              description={`${formatNumber(insights.expiredMedicines)} active medicines have at least one expired batch.`}
+              value={
+                loading
+                  ? "..."
+                  : formatNumber(insights.expiredMedicines)
+              }
               color="slate"
             />
 
@@ -663,7 +689,11 @@ export default function ReportsPage() {
               icon={<FileBarChart size={19} />}
               title="Inventory Records"
               description={`${formatNumber(insights.totalBatches)} stock batches recorded in the database.`}
-              value={loading ? "..." : formatNumber(insights.totalBatches)}
+              value={
+                loading
+                  ? "..."
+                  : formatNumber(insights.totalBatches)
+              }
               color="blue"
             />
           </div>

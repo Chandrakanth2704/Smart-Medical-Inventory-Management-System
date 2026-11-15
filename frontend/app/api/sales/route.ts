@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import type {
@@ -9,9 +10,10 @@ import { requireRole } from "@/lib/auth";
 import { pool } from "@/lib/mysql";
 
 const saleSchema = z.object({
-  customerId: z.number().int().positive().nullable(),
+  customerName: z.string().trim().min(1, "Enter the customer name.").max(150),
+  customerPhone: z.string().trim().max(20).optional().default(""),
   saleDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  paymentMode: z.enum(["CASH", "CARD", "UPI", "BANK"]),
+  paymentMode: z.enum(["CASH", "CARD", "UPI"]),
   items: z
     .array(
       z.object({
@@ -34,14 +36,11 @@ interface StockRow extends RowDataPacket {
   Status: string;
 }
 
-interface CustomerRow extends RowDataPacket {
-  CustomerID: number;
-}
-
 interface SaleRow extends RowDataPacket {
   SaleID: number;
   invoice: string;
   customer: string;
+  customerPhone: string | null;
   date: string;
   items: number;
   quantity: number;
@@ -49,11 +48,21 @@ interface SaleRow extends RowDataPacket {
   paymentMode: string;
 }
 
+interface CustomerLookupRow extends RowDataPacket {
+  CustomerID: number;
+  CustomerName: string;
+  Phone: string;
+}
+
 function getInvoiceNumber(id: number) {
   return `SAL-${new Date().getFullYear()}-${String(id).padStart(3, "0")}`;
 }
 
-export async function GET() {
+function normalizePhone(phone: string) {
+  return phone.replace(/[\s()-]/g, "");
+}
+
+export async function GET(request: NextRequest) {
   try {
     const session = await requireRole(["ADMIN"]);
 
@@ -64,6 +73,43 @@ export async function GET() {
       );
     }
 
+    // Customer lookup by phone number.
+    const phone = request.nextUrl.searchParams.get("phone");
+
+    if (phone !== null) {
+      const normalizedPhone = normalizePhone(phone);
+
+      if (!normalizedPhone || normalizedPhone.length > 20) {
+        return NextResponse.json(
+          { message: "Enter a valid customer phone number." },
+          { status: 400 }
+        );
+      }
+
+      const [customerRows] = await pool.execute<CustomerLookupRow[]>(
+        `SELECT CustomerID, CustomerName, Phone
+         FROM customers
+         WHERE Phone = ?
+           AND Type = 'REGULAR'
+           AND Status = 'ACTIVE'
+         LIMIT 1`,
+        [normalizedPhone]
+      );
+
+      const customer = customerRows[0];
+
+      return NextResponse.json({
+        found: Boolean(customer),
+        customer: customer
+          ? {
+              name: customer.CustomerName,
+              phone: customer.Phone,
+            }
+          : null,
+      });
+    }
+
+    // Existing sales register.
     const [sales] = await pool.execute<SaleRow[]>(
       `SELECT
          s.SaleID,
@@ -73,7 +119,8 @@ export async function GET() {
            '-',
            LPAD(s.SaleID, 3, '0')
          ) AS invoice,
-         COALESCE(c.CustomerName, 'Walk-in Customer') AS customer,
+         COALESCE(s.CustomerName, c.CustomerName, 'Walk-in Customer') AS customer,
+         COALESCE(s.CustomerPhone, c.Phone) AS customerPhone,
          DATE_FORMAT(s.SaleDate, '%Y-%m-%d') AS date,
          COUNT(si.SaleItemID) AS items,
          COALESCE(SUM(si.Quantity), 0) AS quantity,
@@ -87,21 +134,15 @@ export async function GET() {
        GROUP BY
          s.SaleID,
          s.SaleDate,
+         s.CustomerName,
+         s.CustomerPhone,
          c.CustomerName,
+         c.Phone,
          s.PaymentMode
        ORDER BY s.SaleDate DESC, s.SaleID DESC`
     );
 
-    const [customers] = await pool.execute<RowDataPacket[]>(
-      `SELECT
-         CAST(CustomerID AS CHAR) AS id,
-         CustomerName AS name,
-         Type AS type
-       FROM customers
-       WHERE Status = 'ACTIVE'
-       ORDER BY CustomerName ASC`
-    );
-
+    // Available stock.
     const [stock] = await pool.execute<RowDataPacket[]>(
       `SELECT
          CAST(st.StockID AS CHAR) AS stockId,
@@ -126,6 +167,7 @@ export async function GET() {
       id: Number(sale.SaleID),
       invoice: sale.invoice,
       customer: sale.customer,
+      customerPhone: sale.customerPhone,
       date: sale.date,
       items: Number(sale.items),
       quantity: Number(sale.quantity),
@@ -135,7 +177,6 @@ export async function GET() {
 
     return NextResponse.json({
       sales: formattedSales,
-      customers,
       stock,
     });
   } catch (error) {
@@ -177,11 +218,21 @@ export async function POST(request: NextRequest) {
     }
 
     const sale = validation.data;
+    const normalizedPhone = normalizePhone(sale.customerPhone);
+
+    if (normalizedPhone.length > 20) {
+      return NextResponse.json(
+        { message: "Enter a valid customer phone number." },
+        { status: 400 }
+      );
+    }
 
     connection = await pool.getConnection();
+
     await connection.beginTransaction();
     transactionStarted = true;
 
+    // Validate sale date.
     const [dateRows] = await connection.execute<RowDataPacket[]>(
       `SELECT DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS currentDate`
     );
@@ -196,27 +247,43 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (sale.customerId !== null) {
-      const [customerRows] = await connection.execute<CustomerRow[]>(
-        `SELECT CustomerID
+    // Find an existing customer or create a new customer.
+    let customerId: number | null = null;
+    let customerName = sale.customerName;
+
+    if (normalizedPhone) {
+      const [customerRows] = await connection.execute<CustomerLookupRow[]>(
+        `SELECT CustomerID, CustomerName, Phone
          FROM customers
-         WHERE CustomerID = ?
+         WHERE Phone = ?
+           AND Type = 'REGULAR'
            AND Status = 'ACTIVE'
+         LIMIT 1
          FOR UPDATE`,
-        [sale.customerId]
+        [normalizedPhone]
       );
 
-      if (customerRows.length === 0) {
-        await connection.rollback();
-        transactionStarted = false;
+      const existingCustomer = customerRows[0];
 
-        return NextResponse.json(
-          { message: "The selected customer is unavailable." },
-          { status: 400 }
-        );
+      if (existingCustomer) {
+        // Reuse the existing customer.
+        customerId = Number(existingCustomer.CustomerID);
+        customerName = existingCustomer.CustomerName;
+      } else {
+        // Save the new customer permanently.
+        const [customerResult] =
+          await connection.execute<ResultSetHeader>(
+            `INSERT INTO customers
+              (CustomerName, Phone, Type, Status)
+             VALUES (?, ?, 'REGULAR', 'ACTIVE')`,
+            [sale.customerName, normalizedPhone]
+          );
+
+        customerId = customerResult.insertId;
       }
     }
 
+    // Combine duplicate stock entries.
     const itemMap = new Map<
       number,
       { quantity: number; discount: number }
@@ -239,6 +306,7 @@ export async function POST(request: NextRequest) {
     const stockIds = Array.from(itemMap.keys());
     const placeholders = stockIds.map(() => "?").join(", ");
 
+    // Lock selected stock rows.
     const [stockRows] = await connection.execute<StockRow[]>(
       `SELECT
          st.StockID,
@@ -271,6 +339,7 @@ export async function POST(request: NextRequest) {
       stockRows.map((row) => [Number(row.StockID), row])
     );
 
+    // Validate stock, expiry and discount.
     for (const [stockId, item] of itemMap) {
       const stockItem = stockById.get(stockId);
 
@@ -283,7 +352,9 @@ export async function POST(request: NextRequest) {
           { status: 400 }
         );
       }
-        const expiryDate = String(stockItem.ExpiryDate).slice(0, 10);
+
+      const expiryDate = String(stockItem.ExpiryDate).slice(0, 10);
+
       if (expiryDate < sale.saleDate) {
         await connection.rollback();
         transactionStarted = false;
@@ -327,21 +398,24 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const [saleResult] =
-      await connection.execute<ResultSetHeader>(
-        `INSERT INTO sales
-          (CustomerID, UserID, SaleDate, PaymentMode)
-         VALUES (?, ?, ?, ?)`,
-        [
-          sale.customerId,
-          session.userId,
-          `${sale.saleDate} 12:00:00`,
-          sale.paymentMode,
-        ]
-      );
+    // Create sale linked to the customer.
+    const [saleResult] = await connection.execute<ResultSetHeader>(
+      `INSERT INTO sales
+        (CustomerID, CustomerName, CustomerPhone, UserID, SaleDate, PaymentMode)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        customerId,
+        customerName,
+        normalizedPhone || null,
+        session.userId,
+        `${sale.saleDate} 12:00:00`,
+        sale.paymentMode,
+      ]
+    );
 
     const saleId = saleResult.insertId;
 
+    // Insert sale items and update stock.
     for (const [stockId, item] of itemMap) {
       const stockItem = stockById.get(stockId)!;
 
@@ -374,6 +448,7 @@ export async function POST(request: NextRequest) {
       }
     }
 
+    // Commit customer, sale and stock changes together.
     await connection.commit();
     transactionStarted = false;
 

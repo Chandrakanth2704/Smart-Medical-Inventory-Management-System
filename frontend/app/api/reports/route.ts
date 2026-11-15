@@ -18,7 +18,8 @@ interface InventoryRow extends RowDataPacket {
   inStock: number | string;
   lowStock: number | string;
   outOfStock: number | string;
-  expiredBatches: number | string;
+  expiredMedicines: number | string;
+  expiringMedicines: number | string;
 }
 
 interface MonthlyRow extends RowDataPacket {
@@ -117,6 +118,7 @@ export async function GET(request: NextRequest) {
     const purchaseCount = toNumber(purchaseRows[0]?.count);
 
     // Current inventory status, independent of the selected period.
+    // Stock quantities are combined across all batches for each medicine.
     const [inventoryRows] = await pool.execute<InventoryRow[]>(
       `SELECT
          COUNT(*) AS totalMedicines,
@@ -146,11 +148,24 @@ export async function GET(request: NextRequest) {
          ) AS outOfStock,
 
          (
-           SELECT COUNT(*)
+           SELECT COUNT(DISTINCT expired.MedicineID)
            FROM stock expired
+           INNER JOIN medicines expiredMedicine
+             ON expiredMedicine.MedicineID = expired.MedicineID
            WHERE expired.ExpiryDate < CURDATE()
-             AND expired.Quantity > 0
-         ) AS expiredBatches
+             AND expiredMedicine.Status = 'ACTIVE'
+         ) AS expiredMedicines,
+
+         (
+           SELECT COUNT(DISTINCT upcoming.MedicineID)
+           FROM stock upcoming
+           INNER JOIN medicines upcomingMedicine
+             ON upcomingMedicine.MedicineID = upcoming.MedicineID
+           WHERE upcoming.ExpiryDate >= CURDATE()
+             AND upcoming.ExpiryDate <= DATE_ADD(CURDATE(), INTERVAL 90 DAY)
+             AND upcoming.Quantity > 0
+             AND upcomingMedicine.Status = 'ACTIVE'
+         ) AS expiringMedicines
 
        FROM medicines m
        LEFT JOIN (
@@ -326,7 +341,7 @@ export async function GET(request: NextRequest) {
       },
       {
         name: "Expired",
-        value: toNumber(inventory?.expiredBatches),
+        value: toNumber(inventory?.expiredMedicines),
       },
     ];
 
@@ -353,7 +368,8 @@ export async function GET(request: NextRequest) {
         totalUnits: toNumber(inventory?.totalUnits),
         lowStockMedicines: toNumber(inventory?.lowStock),
         outOfStockMedicines: toNumber(inventory?.outOfStock),
-        expiredBatches: toNumber(inventory?.expiredBatches),
+        expiredMedicines: toNumber(inventory?.expiredMedicines),
+        expiringMedicines: toNumber(inventory?.expiringMedicines),
       },
     });
   } catch (error) {

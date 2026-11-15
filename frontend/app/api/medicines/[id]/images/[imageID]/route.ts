@@ -28,6 +28,15 @@ interface MedicineImageDocument extends Document {
   uploadedBy: string;
 }
 
+interface RouteParams {
+  id: string;
+  imageID: string;
+}
+
+interface RouteContext {
+  params: Promise<RouteParams>;
+}
+
 function isValidMedicineId(value: string): boolean {
   if (!/^[1-9]\d{0,19}$/.test(value)) {
     return false;
@@ -63,7 +72,6 @@ async function getImageContext(
   });
 
   return {
-    db,
     bucket,
     images,
     fileId,
@@ -75,17 +83,14 @@ async function getImageContext(
 // ADMIN and CUSTOMER can view images.
 export async function GET(
   _request: NextRequest,
-  context: {
-    params: Promise<{ id: string; imageID: string }>;
-  }
+  context: RouteContext
 ) {
-  let downloadStream:
-    | Awaited<ReturnType<typeof getGridFSBucket>>["openDownloadStream"] extends (
-        ...args: never[]
-      ) => infer R
-      ? R
-      : never
-    | undefined = undefined;
+  // Correctly infer the GridFS download stream type.
+  type DownloadStream = ReturnType<
+    Awaited<ReturnType<typeof getGridFSBucket>>["openDownloadStream"]
+  >;
+
+  let downloadStream: DownloadStream | undefined;
 
   try {
     const session = await requireRole(["ADMIN", "CUSTOMER"]);
@@ -212,9 +217,7 @@ export async function GET(
 // Only ADMIN can update image metadata.
 export async function PATCH(
   request: NextRequest,
-  context: {
-    params: Promise<{ id: string; imageID: string }>;
-  }
+  context: RouteContext
 ) {
   try {
     const session = await requireRole(["ADMIN"]);
@@ -240,16 +243,29 @@ export async function PATCH(
       );
     }
 
-    let body: Record<string, unknown>;
+    let parsedBody: unknown;
 
     try {
-      body = await request.json();
+      parsedBody = await request.json();
     } catch {
       return NextResponse.json(
         { message: "Invalid JSON request body." },
         { status: 400 }
       );
     }
+
+    if (
+      parsedBody === null ||
+      typeof parsedBody !== "object" ||
+      Array.isArray(parsedBody)
+    ) {
+      return NextResponse.json(
+        { message: "Request body must be a valid JSON object." },
+        { status: 400 }
+      );
+    }
+
+    const body = parsedBody as Record<string, unknown>;
 
     const allowedFields = [
       "altText",
@@ -279,6 +295,7 @@ export async function PATCH(
       displayOrder?: number;
     } = {};
 
+    // Validate image description.
     if ("altText" in body) {
       if (
         body.altText !== null &&
@@ -298,7 +315,10 @@ export async function PATCH(
           ? body.altText.trim()
           : null;
 
-      if (altText !== null && altText.length > 200) {
+      if (
+        altText !== null &&
+        altText.length > 200
+      ) {
         return NextResponse.json(
           {
             message:
@@ -311,6 +331,7 @@ export async function PATCH(
       updateFields.altText = altText;
     }
 
+    // Validate display order.
     if ("displayOrder" in body) {
       if (
         typeof body.displayOrder !== "number" ||
@@ -330,6 +351,7 @@ export async function PATCH(
       updateFields.displayOrder = body.displayOrder;
     }
 
+    // Validate primary image status.
     if (
       "isPrimary" in body &&
       typeof body.isPrimary !== "boolean"
@@ -387,7 +409,9 @@ export async function PATCH(
         .toArray();
 
       const previousPrimaryIds =
-        previousPrimaryImages.map((item) => item._id);
+        previousPrimaryImages.map(
+          (item) => item._id
+        );
 
       try {
         await images.updateMany(
@@ -468,7 +492,8 @@ export async function PATCH(
     });
 
     return NextResponse.json({
-      message: "Medicine image metadata updated successfully.",
+      message:
+        "Medicine image metadata updated successfully.",
       image: updatedImage
         ? {
             id: updatedImage._id.toString(),
@@ -515,7 +540,8 @@ export async function PATCH(
 
     return NextResponse.json(
       {
-        message: "Unable to update medicine image metadata.",
+        message:
+          "Unable to update medicine image metadata.",
       },
       { status: 500 }
     );
@@ -527,9 +553,7 @@ export async function PATCH(
 // Only ADMIN can delete images.
 export async function DELETE(
   _request: NextRequest,
-  context: {
-    params: Promise<{ id: string; imageID: string }>;
-  }
+  context: RouteContext
 ) {
   try {
     const session = await requireRole(["ADMIN"]);
@@ -617,8 +641,9 @@ export async function DELETE(
       }
     }
 
-    // Delete metadata first. If GridFS cleanup fails,
-    // the image will no longer appear in the gallery.
+    // Delete metadata first.
+    // If GridFS cleanup fails, the image will no longer
+    // appear in the gallery.
     const deleteResult = await images.deleteOne({
       medicineId: id,
       fileId,

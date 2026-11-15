@@ -19,7 +19,6 @@ import {
   Package,
   Clock3,
   CheckCircle2,
-  SlidersHorizontal,
   RotateCcw,
 } from "lucide-react";
 
@@ -35,6 +34,12 @@ type StockItem = {
   quantity: number;
   reorderLevel: number;
   medicineStatus: "ACTIVE" | "INACTIVE";
+};
+
+type MedicineOption = {
+  id: number;
+  name: string;
+  status: string;
 };
 
 type StockStatus =
@@ -61,6 +66,15 @@ const adjustmentReasons = [
 ];
 
 const PAGE_SIZE = 8;
+
+function getTodayDateString() {
+  const today = new Date();
+  const year = today.getFullYear();
+  const month = String(today.getMonth() + 1).padStart(2, "0");
+  const day = String(today.getDate()).padStart(2, "0");
+
+  return `${year}-${month}-${day}`;
+}
 
 function getDaysUntilExpiry(
   expiryDate: string,
@@ -156,11 +170,25 @@ export default function InventoryPage() {
 
   const [currentDate, setCurrentDate] = useState<Date | null>(null);
 
+  // Existing stock adjustment state.
   const [adjustmentOpen, setAdjustmentOpen] = useState(false);
   const [selectedStockId, setSelectedStockId] = useState("");
   const [adjustment, setAdjustment] = useState("");
   const [reason, setReason] = useState("Stock received");
   const [remarks, setRemarks] = useState("");
+
+  // New batch registration state.
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [medicines, setMedicines] = useState<MedicineOption[]>([]);
+  const [loadingMedicines, setLoadingMedicines] = useState(false);
+
+  const [batchMedicineId, setBatchMedicineId] = useState("");
+  const [batchNo, setBatchNo] = useState("");
+  const [batchManufactureDate, setBatchManufactureDate] = useState("");
+  const [batchExpiryDate, setBatchExpiryDate] = useState("");
+  const [batchQuantity, setBatchQuantity] = useState("");
+
+  const [batchError, setBatchError] = useState("");
 
   const [sortKey, setSortKey] = useState<SortKey>("medicine");
   const [sortDirection, setSortDirection] = useState<"asc" | "desc">("asc");
@@ -302,6 +330,157 @@ export default function InventoryPage() {
     setAdjustment("");
     setRemarks("");
     setMessage("");
+  }
+
+  async function openNewBatch() {
+    setBatchError("");
+    setMessage("");
+
+    setBatchMedicineId("");
+    setBatchNo("");
+    setBatchManufactureDate("");
+    setBatchExpiryDate("");
+    setBatchQuantity("");
+
+    setBatchOpen(true);
+    setLoadingMedicines(true);
+
+    try {
+      const response = await fetch("/api/medicines", {
+        method: "GET",
+        cache: "no-store",
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to fetch medicines.");
+      }
+
+      const activeMedicines: MedicineOption[] = Array.isArray(data.medicines)
+        ? data.medicines.filter(
+            (medicine: MedicineOption) => medicine.status === "Active"
+          )
+        : [];
+
+      setMedicines(activeMedicines);
+    } catch (err) {
+      setBatchError(
+        err instanceof Error
+          ? err.message
+          : "Unable to load the medicine list."
+      );
+    } finally {
+      setLoadingMedicines(false);
+    }
+  }
+
+  function closeNewBatch() {
+    if (saving) return;
+
+    setBatchOpen(false);
+    setBatchError("");
+    setBatchMedicineId("");
+    setBatchNo("");
+    setBatchManufactureDate("");
+    setBatchExpiryDate("");
+    setBatchQuantity("");
+  }
+
+  async function registerNewBatch() {
+    setBatchError("");
+
+    if (!batchMedicineId) {
+      setBatchError("Select a medicine.");
+      return;
+    }
+
+    if (!batchNo.trim()) {
+      setBatchError("Enter the manufacturer batch number.");
+      return;
+    }
+
+    if (!batchExpiryDate) {
+      setBatchError("Select the expiry date.");
+      return;
+    }
+
+    if (batchExpiryDate <= getTodayDateString()) {
+      setBatchError("Expiry date must be in the future.");
+      return;
+    }
+
+    if (
+      batchManufactureDate &&
+      batchManufactureDate > batchExpiryDate
+    ) {
+      setBatchError(
+        "Manufacture date cannot be later than the expiry date."
+      );
+      return;
+    }
+
+    const quantity = Number(batchQuantity);
+
+    if (
+      !batchQuantity.trim() ||
+      !Number.isSafeInteger(quantity) ||
+      quantity <= 0 ||
+      quantity > 2147483647
+    ) {
+      setBatchError(
+        "Enter a valid positive whole number. Maximum quantity is 2,147,483,647."
+      );
+      return;
+    }
+
+    setSaving(true);
+
+    try {
+      const response = await fetch("/api/inventory/batches", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          medicineId: batchMedicineId,
+          batchNo: batchNo.trim(),
+          manufactureDate: batchManufactureDate || null,
+          expiryDate: batchExpiryDate,
+          quantity,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || "Unable to register the new stock batch."
+        );
+      }
+
+      setBatchOpen(false);
+      setBatchMedicineId("");
+      setBatchNo("");
+      setBatchManufactureDate("");
+      setBatchExpiryDate("");
+      setBatchQuantity("");
+      setBatchError("");
+
+      await fetchInventory(true);
+
+      setMessage(
+        data.message || "New stock batch registered successfully."
+      );
+    } catch (err) {
+      setBatchError(
+        err instanceof Error
+          ? err.message
+          : "Unable to register the new stock batch."
+      );
+    } finally {
+      setSaving(false);
+    }
   }
 
   function handleSort(key: SortKey) {
@@ -588,6 +767,15 @@ export default function InventoryPage() {
 
           <button
             type="button"
+            onClick={openNewBatch}
+            className="inline-flex items-center justify-center gap-2 rounded-xl border border-teal-200 bg-white px-4 py-3 text-sm font-semibold text-teal-700 shadow-sm transition-all hover:-translate-y-0.5 hover:bg-teal-50 dark:border-teal-900 dark:bg-slate-900 dark:text-teal-400 dark:hover:bg-teal-950/30"
+          >
+            <Plus size={18} />
+            Add New Batch
+          </button>
+
+          <button
+            type="button"
             onClick={() => openAdjustment()}
             disabled={stock.length === 0}
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-blue-600 to-teal-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-teal-600/15 transition-all hover:-translate-y-0.5 hover:shadow-xl disabled:cursor-not-allowed disabled:opacity-50"
@@ -621,7 +809,7 @@ export default function InventoryPage() {
         </div>
       )}
 
-      {message && !adjustmentOpen && (
+      {message && !adjustmentOpen && !batchOpen && (
         <div className="inventory-enter flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-700 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-300">
           <CheckCircle2 size={18} />
           {message}
@@ -1050,6 +1238,239 @@ export default function InventoryPage() {
           </div>
         </div>
       </section>
+
+      {/* New batch registration drawer */}
+      {batchOpen && (
+        <div
+          className="inventory-modal-backdrop fixed inset-0 z-[110] flex justify-end bg-slate-950/45 backdrop-blur-[2px]"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) closeNewBatch();
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="batch-title"
+            className="inventory-drawer flex h-full w-full max-w-lg flex-col overflow-y-auto border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 px-6 py-5 dark:border-slate-800">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-[0.14em] text-teal-600 dark:text-teal-400">
+                  Inventory operation
+                </p>
+
+                <h2
+                  id="batch-title"
+                  className="mt-1 text-xl font-bold text-slate-900 dark:text-white"
+                >
+                  Add New Batch
+                </h2>
+
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Register a new batch for an existing medicine.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={closeNewBatch}
+                disabled={saving}
+                className="rounded-xl p-2.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50 dark:hover:bg-slate-800 dark:hover:text-white"
+                aria-label="Close new batch panel"
+              >
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-5 px-6 py-6">
+              <div>
+                <label
+                  htmlFor="batch-medicine"
+                  className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Select Medicine
+                </label>
+
+                <select
+                  id="batch-medicine"
+                  value={batchMedicineId}
+                  onChange={(event) => setBatchMedicineId(event.target.value)}
+                  disabled={saving || loadingMedicines}
+                  className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none transition-all focus:border-teal-400 focus:ring-4 focus:ring-teal-500/10 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                >
+                  <option value="">
+                    {loadingMedicines
+                      ? "Loading medicines..."
+                      : "Select an active medicine"}
+                  </option>
+
+                  {medicines.map((medicine) => (
+                    <option key={medicine.id} value={medicine.id}>
+                      {medicine.name}
+                    </option>
+                  ))}
+                </select>
+
+                {!loadingMedicines && medicines.length === 0 && (
+                  <p className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+                    No active medicines are available. Add or activate a
+                    medicine first.
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="batch-number"
+                  className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Manufacturer Batch Number
+                </label>
+
+                <input
+                  id="batch-number"
+                  type="text"
+                  value={batchNo}
+                  onChange={(event) => setBatchNo(event.target.value)}
+                  disabled={saving}
+                  maxLength={80}
+                  placeholder="Enter manufacturer batch number"
+                  className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none transition-all placeholder:text-slate-400 focus:border-teal-400 focus:ring-4 focus:ring-teal-500/10 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="batch-manufacture-date"
+                  className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Manufacture Date
+                  <span className="ml-1 font-normal text-slate-400">
+                    (Optional)
+                  </span>
+                </label>
+
+                <input
+                  id="batch-manufacture-date"
+                  type="date"
+                  value={batchManufactureDate}
+                  max={batchExpiryDate || undefined}
+                  onChange={(event) =>
+                    setBatchManufactureDate(event.target.value)
+                  }
+                  disabled={saving}
+                  className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none transition-all focus:border-teal-400 focus:ring-4 focus:ring-teal-500/10 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="batch-expiry-date"
+                  className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Expiry Date
+                </label>
+
+                <input
+                  id="batch-expiry-date"
+                  type="date"
+                  value={batchExpiryDate}
+                  min={getTodayDateString()}
+                  onChange={(event) => setBatchExpiryDate(event.target.value)}
+                  disabled={saving}
+                  className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none transition-all focus:border-teal-400 focus:ring-4 focus:ring-teal-500/10 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="batch-quantity"
+                  className="block text-sm font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  Initial Quantity
+                </label>
+
+                <input
+                  id="batch-quantity"
+                  type="number"
+                  min="1"
+                  max="2147483647"
+                  step="1"
+                  value={batchQuantity}
+                  onChange={(event) => setBatchQuantity(event.target.value)}
+                  disabled={saving}
+                  placeholder="Enter initial stock quantity"
+                  className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 outline-none transition-all placeholder:text-slate-400 focus:border-teal-400 focus:ring-4 focus:ring-teal-500/10 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
+                />
+
+                <p className="mt-2 text-xs text-slate-400 dark:text-slate-500">
+                  Enter the number of units received in this new batch.
+                </p>
+              </div>
+
+              <div className="rounded-xl border border-teal-100 bg-teal-50/60 p-4 dark:border-teal-900/50 dark:bg-teal-950/30">
+                <div className="flex items-start gap-3">
+                  <Package
+                    size={19}
+                    className="mt-0.5 shrink-0 text-teal-700 dark:text-teal-400"
+                  />
+
+                  <div>
+                    <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                      Automatic inventory batch code
+                    </p>
+                    <p className="mt-1 text-xs leading-5 text-slate-600 dark:text-slate-400">
+                      A unique six-digit inventory batch code will be
+                      generated automatically after registration.
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {batchError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-300">
+                  {batchError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex gap-3 border-t border-slate-100 bg-slate-50/70 px-6 py-5 dark:border-slate-800 dark:bg-slate-900/70">
+              <button
+                type="button"
+                onClick={closeNewBatch}
+                disabled={saving}
+                className="flex-1 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-600 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                onClick={registerNewBatch}
+                disabled={
+                  saving ||
+                  loadingMedicines ||
+                  medicines.length === 0 ||
+                  !batchMedicineId ||
+                  !batchNo.trim() ||
+                  !batchExpiryDate ||
+                  !batchQuantity.trim()
+                }
+                className="flex-1 rounded-xl bg-gradient-to-r from-blue-600 to-teal-600 px-4 py-3 text-sm font-semibold text-white shadow-lg shadow-teal-600/15 transition-all hover:-translate-y-0.5 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {saving ? (
+                  <span className="inline-flex items-center justify-center gap-2">
+                    <RefreshCw size={15} className="animate-spin" />
+                    Registering...
+                  </span>
+                ) : (
+                  "Register Batch"
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Stock adjustment drawer */}
       {adjustmentOpen && (
