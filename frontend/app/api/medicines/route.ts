@@ -7,6 +7,7 @@ import type {
   RowDataPacket,
 } from "mysql2/promise";
 
+import { tryLogActivity } from "@/lib/activity-logger";
 import { pool } from "@/lib/mysql";
 import { requireRole } from "@/lib/auth";
 import { getMongoDb } from "@/lib/mongodb";
@@ -633,6 +634,29 @@ export async function POST(request: NextRequest) {
 
     // 7. Commit all operations together.
     await connection.commit();
+
+    // 8. Record the successful medicine creation in MongoDB.
+const activityLogged = await tryLogActivity({
+  userId: session.userId,
+  role: session.role,
+  action: "CREATE_MEDICINE",
+  entityType: "MEDICINE",
+  entityId: medicineId,
+  changes: {
+    after: {
+      name: data.medicine.name,
+      categoryId: data.medicine.categoryId,
+      price: data.medicine.price,
+      reorderLevel: data.medicine.reorderLevel,
+      status: data.medicine.status,
+    },
+  },
+});
+
+console.log("Medicine activity logging result:", {
+  medicineId,
+  activityLogged,
+});
 
     return NextResponse.json(
       {

@@ -1,4 +1,4 @@
-
+﻿
 import { NextRequest, NextResponse } from "next/server";
 import { randomInt } from "crypto";
 import type {
@@ -10,14 +10,35 @@ import { z } from "zod";
 
 import { pool } from "@/lib/mysql";
 import { requireRole } from "@/lib/auth";
+import { tryLogActivity } from "@/lib/activity-logger";
+
+// -----------------------------------------------------
+// Validation schema
+// -----------------------------------------------------
 
 const batchSchema = z.object({
-  medicineId: z.string().regex(/^[1-9]\d*$/, "Select a valid medicine."),
-  batchNo: z.string().trim().min(1, "Batch number is required.").max(80),
+  medicineId: z
+    .string()
+    .regex(/^[1-9]\d*$/, "Select a valid medicine."),
+
+  batchNo: z
+    .string()
+    .trim()
+    .min(1, "Batch number is required.")
+    .max(80),
+
   manufactureDate: z.string().nullable().optional(),
-  expiryDate: z.string().min(1, "Expiry date is required."),
+
+  expiryDate: z
+    .string()
+    .min(1, "Expiry date is required."),
+
   quantity: z.number().int().min(1).max(2147483647),
 });
+
+// -----------------------------------------------------
+// MySQL row interfaces
+// -----------------------------------------------------
 
 interface MedicineRow extends RowDataPacket {
   MedicineID: string;
@@ -34,6 +55,10 @@ interface StockRow extends RowDataPacket {
   InventoryBatchCode: string;
 }
 
+// -----------------------------------------------------
+// Date validation
+// -----------------------------------------------------
+
 function isValidDate(value: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     return false;
@@ -47,6 +72,10 @@ function isValidDate(value: string): boolean {
   );
 }
 
+// -----------------------------------------------------
+// MySQL duplicate-entry detection
+// -----------------------------------------------------
+
 function isDuplicateEntry(error: unknown): boolean {
   return (
     typeof error === "object" &&
@@ -56,16 +85,24 @@ function isDuplicateEntry(error: unknown): boolean {
   );
 }
 
+// -----------------------------------------------------
+// POST: Register a new inventory stock batch
+// -----------------------------------------------------
+
 export async function POST(request: NextRequest) {
+  // 1. Verify ADMIN authorization.
   const session = await requireRole(["ADMIN"]);
 
   if (!session) {
     return NextResponse.json(
-      { message: "Unauthorized. Admin access is required." },
+      {
+        message: "Unauthorized. Admin access is required.",
+      },
       { status: 403 }
     );
   }
 
+  // 2. Parse request body.
   let body: unknown;
 
   try {
@@ -77,6 +114,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // 3. Validate incoming batch information.
   const validation = batchSchema.safeParse(body);
 
   if (!validation.success) {
@@ -91,8 +129,10 @@ export async function POST(request: NextRequest) {
   }
 
   const data = validation.data;
+
   const manufactureDate = data.manufactureDate || null;
 
+  // 4. Validate expiry date.
   if (!isValidDate(data.expiryDate)) {
     return NextResponse.json(
       { message: "Enter a valid expiry date." },
@@ -100,6 +140,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // 5. Validate manufacture date.
   if (manufactureDate && !isValidDate(manufactureDate)) {
     return NextResponse.json(
       { message: "Enter a valid manufacture date." },
@@ -107,6 +148,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // 6. Manufacture date cannot exceed expiry date.
   if (
     manufactureDate &&
     manufactureDate > data.expiryDate
@@ -120,6 +162,7 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // 7. Validate authenticated user.
   const userId = String(session.userId);
 
   if (!/^[1-9]\d*$/.test(userId)) {
@@ -129,13 +172,25 @@ export async function POST(request: NextRequest) {
     );
   }
 
-    let connection: PoolConnection | undefined;
+  let connection: PoolConnection | undefined;
+  let transactionStarted = false;
+  let committed = false;
+
+  let stockId: number | null = null;
+  let inventoryBatchCode = "";
+
+  let medicineId = "";
+  let medicineName = "";
 
   try {
+    // 8. Acquire MySQL connection.
     connection = await pool.getConnection();
-    await connection.beginTransaction();
 
-    // 1. Verify that the medicine exists and is active.
+    // 9. Begin transaction.
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    // 10. Verify that the medicine exists and is active.
     const [medicineRows] = await connection.execute<MedicineRow[]>(
       `SELECT
          CAST(MedicineID AS CHAR) AS MedicineID,
@@ -149,6 +204,7 @@ export async function POST(request: NextRequest) {
 
     if (medicineRows.length === 0) {
       await connection.rollback();
+      transactionStarted = false;
 
       return NextResponse.json(
         { message: "The selected medicine does not exist." },
@@ -160,6 +216,7 @@ export async function POST(request: NextRequest) {
 
     if (medicine.Status !== "ACTIVE") {
       await connection.rollback();
+      transactionStarted = false;
 
       return NextResponse.json(
         { message: "Cannot add stock to an inactive medicine." },
@@ -167,21 +224,28 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Check the current database date.
+    medicineId = medicine.MedicineID;
+    medicineName = medicine.MedicineName;
+
+    // 11. Check current MySQL database date.
     const [dateRows] = await connection.execute<DateRow[]>(
       `SELECT DATE_FORMAT(CURDATE(), '%Y-%m-%d') AS Today`
     );
 
     if (data.expiryDate <= dateRows[0].Today) {
       await connection.rollback();
+      transactionStarted = false;
 
       return NextResponse.json(
-        { message: "A new stock batch must have a future expiry date." },
+        {
+          message:
+            "A new stock batch must have a future expiry date.",
+        },
         { status: 400 }
       );
     }
 
-    // 3. Check for an existing batch number.
+    // 12. Check for duplicate medicine/batch combinations.
     const [existingRows] = await connection.execute<StockRow[]>(
       `SELECT
          CAST(StockID AS CHAR) AS StockID,
@@ -195,6 +259,7 @@ export async function POST(request: NextRequest) {
 
     if (existingRows.length > 0) {
       await connection.rollback();
+      transactionStarted = false;
 
       return NextResponse.json(
         {
@@ -205,33 +270,33 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 4. Generate a unique six-digit inventory batch code.
-    let stockId: number | null = null;
-    let inventoryBatchCode = "";
-
+    // 13. Generate a unique six-digit inventory batch code.
     for (let attempt = 0; attempt < 10; attempt++) {
-      inventoryBatchCode = String(randomInt(100000, 1000000));
+      inventoryBatchCode = String(
+        randomInt(100000, 1000000)
+      );
 
       try {
-        const [result] = await connection.execute<ResultSetHeader>(
-          `INSERT INTO stock (
-             MedicineID,
-             BatchNo,
-             InventoryBatchCode,
-             ManufactureDate,
-             ExpiryDate,
-             Quantity
-           )
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            data.medicineId,
-            data.batchNo,
-            inventoryBatchCode,
-            manufactureDate,
-            data.expiryDate,
-            data.quantity,
-          ]
-        );
+        const [result] =
+          await connection.execute<ResultSetHeader>(
+            `INSERT INTO stock (
+               MedicineID,
+               BatchNo,
+               InventoryBatchCode,
+               ManufactureDate,
+               ExpiryDate,
+               Quantity
+             )
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+              data.medicineId,
+              data.batchNo,
+              inventoryBatchCode,
+              manufactureDate,
+              data.expiryDate,
+              data.quantity,
+            ]
+          );
 
         stockId = result.insertId;
         break;
@@ -240,21 +305,23 @@ export async function POST(request: NextRequest) {
           throw error;
         }
 
-        // A duplicate medicine/batch pair must not be treated
-        // as a random inventory-code collision.
-        const [duplicateRows] = await connection.execute<StockRow[]>(
-          `SELECT
-             CAST(StockID AS CHAR) AS StockID,
-             InventoryBatchCode
-           FROM stock
-           WHERE MedicineID = ?
-             AND BatchNo = ?
-           FOR UPDATE`,
-          [data.medicineId, data.batchNo]
-        );
+        // Check whether the duplicate is a batch number
+        // rather than a generated inventory code.
+        const [duplicateRows] =
+          await connection.execute<StockRow[]>(
+            `SELECT
+               CAST(StockID AS CHAR) AS StockID,
+               InventoryBatchCode
+             FROM stock
+             WHERE MedicineID = ?
+               AND BatchNo = ?
+             FOR UPDATE`,
+            [data.medicineId, data.batchNo]
+          );
 
         if (duplicateRows.length > 0) {
           await connection.rollback();
+          transactionStarted = false;
 
           return NextResponse.json(
             {
@@ -264,6 +331,8 @@ export async function POST(request: NextRequest) {
             { status: 409 }
           );
         }
+
+        // Otherwise retry with another generated code.
       }
     }
 
@@ -273,7 +342,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 5. Record the initial quantity in stock adjustment history.
+    // 14. Record initial stock in MySQL adjustment history.
     await connection.execute<ResultSetHeader>(
       `INSERT INTO stock_adjustments (
          StockID,
@@ -292,31 +361,29 @@ export async function POST(request: NextRequest) {
       ]
     );
 
-    // 6. Commit the batch and its history together.
+    // 15. Commit stock batch and adjustment history together.
     await connection.commit();
 
-    return NextResponse.json(
-      {
-        message: "New stock batch registered successfully.",
-        stock: {
-          id: String(stockId),
-          medicineId: medicine.MedicineID,
-          medicine: medicine.MedicineName,
-          batch: data.batchNo,
-          inventoryBatchCode,
-          manufactureDate,
-          expiryDate: data.expiryDate,
-          quantity: data.quantity,
-        },
-      },
-      { status: 201 }
-    );
+    committed = true;
+    transactionStarted = false;
+
   } catch (error) {
-    if (connection) {
-      await connection.rollback();
+    // Roll back only if the transaction has not committed.
+    if (connection && transactionStarted && !committed) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error(
+          "Stock batch rollback error:",
+          rollbackError
+        );
+      }
     }
 
-    console.error("New stock batch registration error:", error);
+    console.error(
+      "New stock batch registration error:",
+      error
+    );
 
     if (isDuplicateEntry(error)) {
       return NextResponse.json(
@@ -329,10 +396,86 @@ export async function POST(request: NextRequest) {
     }
 
     return NextResponse.json(
-      { message: "Unable to register the new stock batch." },
+      {
+        message: "Unable to register the new stock batch.",
+      },
       { status: 500 }
     );
   } finally {
+    // Always release the MySQL connection.
     connection?.release();
   }
+
+  // ---------------------------------------------------
+  // MongoDB activity logging
+  // Runs only after successful MySQL commit.
+  // ---------------------------------------------------
+
+  if (stockId === null) {
+    console.error(
+      "Stock batch committed without a valid stock ID."
+    );
+
+    return NextResponse.json(
+      {
+        message:
+          "Stock batch was committed, but its identifier is unavailable.",
+      },
+      { status: 500 }
+    );
+  }
+
+  // 16. Record stock batch creation in MongoDB.
+  const activityLogged = await tryLogActivity({
+    userId: session.userId,
+    role: session.role,
+    action: "CREATE_STOCK_BATCH",
+    entityType: "INVENTORY",
+    entityId: String(stockId),
+
+    changes: {
+      after: {
+        medicineId,
+        medicineName,
+        batchNo: data.batchNo,
+        inventoryBatchCode,
+        manufactureDate,
+        expiryDate: data.expiryDate,
+        quantity: data.quantity,
+      },
+    },
+  });
+
+  // 17. Debug activity logging.
+  console.log("STOCK BATCH ACTIVITY DEBUG:", {
+    stockId,
+    medicineId,
+    inventoryBatchCode,
+    activityLogged,
+  });
+
+  if (!activityLogged) {
+    console.warn(
+      "Stock batch was committed in MySQL, but MongoDB activity logging failed.",
+      { stockId }
+    );
+  }
+
+  // 18. Return successful response.
+  return NextResponse.json(
+    {
+      message: "New stock batch registered successfully.",
+      stock: {
+        id: String(stockId),
+        medicineId,
+        medicine: medicineName,
+        batch: data.batchNo,
+        inventoryBatchCode,
+        manufactureDate,
+        expiryDate: data.expiryDate,
+        quantity: data.quantity,
+      },
+    },
+    { status: 201 }
+  );
 }

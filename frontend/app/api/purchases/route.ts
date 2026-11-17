@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomInt } from "crypto";
 import { z } from "zod";
+
 import type {
   PoolConnection,
   ResultSetHeader,
@@ -9,8 +10,15 @@ import type {
 
 import { pool } from "@/lib/mysql";
 import { requireRole } from "@/lib/auth";
+import { tryLogActivity } from "@/lib/activity-logger";
 
-const paymentModes = ["CASH", "CARD", "UPI", "BANK", "CREDIT"] as const;
+const paymentModes = [
+  "CASH",
+  "CARD",
+  "UPI",
+  "BANK",
+  "CREDIT",
+] as const;
 
 const newSupplierSchema = z.object({
   name: z.string().trim().min(1).max(150),
@@ -24,8 +32,7 @@ const newSupplierSchema = z.object({
     .optional()
     .refine(
       (value) =>
-        !value ||
-        /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value),
+        !value || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value),
       "Enter a valid supplier email address."
     ),
   address: z.string().trim().nullable().optional(),
@@ -123,8 +130,12 @@ function isValidDate(value: string): boolean {
   );
 }
 
-function getDateValue(value: string | Date | null): string | null {
-  if (!value) return null;
+function getDateValue(
+  value: string | Date | null
+): string | null {
+  if (!value) {
+    return null;
+  }
 
   if (value instanceof Date) {
     return value.toISOString().slice(0, 10);
@@ -151,7 +162,9 @@ function isMatchingBatch(
     stock.ManufactureDate
   );
 
-  const existingExpiryDate = getDateValue(stock.ExpiryDate);
+  const existingExpiryDate = getDateValue(
+    stock.ExpiryDate
+  );
 
   return (
     existingManufactureDate === manufactureDate &&
@@ -234,14 +247,14 @@ async function findOrCreateSupplier(
 
   const [result] = await connection.execute<ResultSetHeader>(
     `INSERT INTO suppliers
-      (
-        SupplierName,
-        ContactPerson,
-        Phone,
-        Email,
-        Address,
-        Status
-      )
+     (
+       SupplierName,
+       ContactPerson,
+       Phone,
+       Email,
+       Address,
+       Status
+     )
      VALUES (?, ?, ?, ?, ?, 'ACTIVE')`,
     [
       newSupplier.name,
@@ -258,7 +271,10 @@ async function findOrCreateSupplier(
 async function getOrCreateStockBatch(
   connection: PoolConnection,
   item: z.infer<typeof purchaseItemSchema>
-): Promise<{ stockId: number; inventoryBatchCode: string }> {
+): Promise<{
+  stockId: number;
+  inventoryBatchCode: string;
+}> {
   const manufactureDate = item.manufactureDate || null;
 
   const [existingRows] = await connection.execute<StockRow[]>(
@@ -301,39 +317,38 @@ async function getOrCreateStockBatch(
 
     return {
       stockId: Number(existingStock.StockID),
-      inventoryBatchCode: existingStock.InventoryBatchCode,
+      inventoryBatchCode:
+        existingStock.InventoryBatchCode,
     };
   }
 
-  // Generate a unique six-digit inventory code.
-  // The database UNIQUE constraint provides the final protection
-  // against duplicate codes.
   for (let attempt = 0; attempt < 10; attempt++) {
     const inventoryBatchCode = String(
       randomInt(100000, 1000000)
     );
 
     try {
-      const [result] = await connection.execute<ResultSetHeader>(
-        `INSERT INTO stock
-          (
-            MedicineID,
-            BatchNo,
-            InventoryBatchCode,
-            ManufactureDate,
-            ExpiryDate,
-            Quantity
-          )
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-          item.medicineId,
-          item.batchNo,
-          inventoryBatchCode,
-          manufactureDate,
-          item.expiryDate,
-          item.quantity,
-        ]
-      );
+      const [result] =
+        await connection.execute<ResultSetHeader>(
+          `INSERT INTO stock
+           (
+             MedicineID,
+             BatchNo,
+             InventoryBatchCode,
+             ManufactureDate,
+             ExpiryDate,
+             Quantity
+           )
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            item.medicineId,
+            item.batchNo,
+            inventoryBatchCode,
+            manufactureDate,
+            item.expiryDate,
+            item.quantity,
+          ]
+        );
 
       return {
         stockId: result.insertId,
@@ -344,8 +359,6 @@ async function getOrCreateStockBatch(
         throw error;
       }
 
-      // A concurrent request may have inserted the same
-      // medicine/manufacturer batch while this transaction ran.
       const [concurrentRows] =
         await connection.execute<StockRow[]>(
           `SELECT
@@ -391,9 +404,6 @@ async function getOrCreateStockBatch(
             concurrentStock.InventoryBatchCode,
         };
       }
-
-      // Otherwise, the randomly generated inventory code
-      // collided with another record. Try another code.
     }
   }
 
@@ -402,7 +412,7 @@ async function getOrCreateStockBatch(
   );
 }
 
-// GET: Retrieve purchase register and purchase item details.
+// GET: Retrieve purchase records and purchase items.
 export async function GET() {
   const session = await requireRole(["ADMIN"]);
 
@@ -414,57 +424,60 @@ export async function GET() {
   }
 
   try {
-    const [purchaseRows] = await pool.execute<PurchaseRow[]>(
-      `SELECT
-         p.PurchaseID,
-         p.PurchaseDate,
-         p.InvoiceNo,
-         p.PaymentMode,
-         p.Notes,
-         p.UserID,
-         s.SupplierName,
-         COUNT(pi.PurchaseItemID) AS ItemCount,
-         COALESCE(SUM(pi.Quantity), 0) AS TotalQuantity,
-         COALESCE(SUM(pi.TotalPrice), 0) AS TotalAmount
-       FROM purchases p
-       INNER JOIN suppliers s
-         ON s.SupplierID = p.SupplierID
-       LEFT JOIN purchase_items pi
-         ON pi.PurchaseID = p.PurchaseID
-       GROUP BY
-         p.PurchaseID,
-         p.PurchaseDate,
-         p.InvoiceNo,
-         p.PaymentMode,
-         p.Notes,
-         p.UserID,
-         s.SupplierName
-       ORDER BY p.PurchaseDate DESC, p.PurchaseID DESC`
-    );
+    const [purchaseRows] =
+      await pool.execute<PurchaseRow[]>(
+        `SELECT
+           p.PurchaseID,
+           p.PurchaseDate,
+           p.InvoiceNo,
+           p.PaymentMode,
+           p.Notes,
+           p.UserID,
+           s.SupplierName,
+           COUNT(pi.PurchaseItemID) AS ItemCount,
+           COALESCE(SUM(pi.Quantity), 0) AS TotalQuantity,
+           COALESCE(SUM(pi.TotalPrice), 0) AS TotalAmount
+         FROM purchases p
+         INNER JOIN suppliers s
+           ON s.SupplierID = p.SupplierID
+         LEFT JOIN purchase_items pi
+           ON pi.PurchaseID = p.PurchaseID
+         GROUP BY
+           p.PurchaseID,
+           p.PurchaseDate,
+           p.InvoiceNo,
+           p.PaymentMode,
+           p.Notes,
+           p.UserID,
+           s.SupplierName
+         ORDER BY p.PurchaseDate DESC, p.PurchaseID DESC`
+      );
 
-    const [itemRows] = await pool.execute<PurchaseItemRow[]>(
-      `SELECT
-         pi.PurchaseID,
-         st.StockID,
-         st.MedicineID,
-         m.MedicineName,
-         st.BatchNo,
-         st.InventoryBatchCode,
-         st.ManufactureDate,
-         st.ExpiryDate,
-         pi.Quantity,
-         pi.PurchaseRate,
-         pi.Discount,
-         pi.TotalPrice
-       FROM purchase_items pi
-       INNER JOIN stock st
-         ON st.StockID = pi.StockID
-       INNER JOIN medicines m
-         ON m.MedicineID = st.MedicineID
-       ORDER BY pi.PurchaseItemID ASC`
-    );
+    const [itemRows] =
+      await pool.execute<PurchaseItemRow[]>(
+        `SELECT
+           pi.PurchaseID,
+           st.StockID,
+           st.MedicineID,
+           m.MedicineName,
+           st.BatchNo,
+           st.InventoryBatchCode,
+           st.ManufactureDate,
+           st.ExpiryDate,
+           pi.Quantity,
+           pi.PurchaseRate,
+           pi.Discount,
+           pi.TotalPrice
+         FROM purchase_items pi
+         INNER JOIN stock st
+           ON st.StockID = pi.StockID
+         INNER JOIN medicines m
+           ON m.MedicineID = st.MedicineID
+         ORDER BY pi.PurchaseItemID ASC`
+      );
 
-    const itemsByPurchase = new Map<number, PurchaseItemRow[]>();
+    const itemsByPurchase =
+      new Map<number, PurchaseItemRow[]>();
 
     for (const item of itemRows) {
       const purchaseId = Number(item.PurchaseID);
@@ -485,7 +498,9 @@ export async function GET() {
         medicine: item.MedicineName,
         batchNo: item.BatchNo,
         inventoryBatchCode: item.InventoryBatchCode,
-        manufactureDate: getDateValue(item.ManufactureDate),
+        manufactureDate: getDateValue(
+          item.ManufactureDate
+        ),
         expiryDate: getDateValue(item.ExpiryDate) || "",
         quantity: Number(item.Quantity),
         purchaseRate: Number(item.PurchaseRate),
@@ -519,7 +534,7 @@ export async function GET() {
   }
 }
 
-// POST: Create supplier if needed, purchase, stock and purchase items.
+// POST: Create a purchase and log it in MongoDB.
 export async function POST(request: NextRequest) {
   const session = await requireRole(["ADMIN"]);
 
@@ -555,8 +570,6 @@ export async function POST(request: NextRequest) {
 
   const data = validation.data;
 
-  // Validate calendar dates and date relationships before
-  // opening the database transaction.
   if (!isValidDate(data.purchaseDate)) {
     return NextResponse.json(
       { message: "Invalid purchase date." },
@@ -619,8 +632,6 @@ export async function POST(request: NextRequest) {
     }
   }
 
-  // Avoid processing the same medicine/manufacturer batch twice
-  // in one purchase request.
   const batchKeys = data.items.map(
     (item) => `${item.medicineId}::${item.batchNo}`
   );
@@ -636,19 +647,31 @@ export async function POST(request: NextRequest) {
   }
 
   let connection: PoolConnection | undefined;
+  let transactionStarted = false;
+  let committed = false;
+
+  let purchaseId = 0;
+  let supplierId = 0;
+
+  const createdItems: {
+    stockId: number;
+    inventoryBatchCode: string;
+  }[] = [];
 
   try {
     connection = await pool.getConnection();
-    await connection.beginTransaction();
 
-    // 1. Find the selected supplier or register a new supplier.
-    const supplierId = await findOrCreateSupplier(
+    await connection.beginTransaction();
+    transactionStarted = true;
+
+    // 1. Find or create supplier.
+    supplierId = await findOrCreateSupplier(
       connection,
       data.supplierId,
       data.newSupplier
     );
 
-    // 2. Validate that every medicine exists and is active.
+    // 2. Validate medicines.
     for (const item of data.items) {
       const [medicineRows] =
         await connection.execute<MedicineRow[]>(
@@ -672,18 +695,18 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // 3. Create the purchase header.
+    // 3. Insert purchase header.
     const [purchaseResult] =
       await connection.execute<ResultSetHeader>(
         `INSERT INTO purchases
-          (
-            SupplierID,
-            UserID,
-            PurchaseDate,
-            InvoiceNo,
-            PaymentMode,
-            Notes
-          )
+         (
+           SupplierID,
+           UserID,
+           PurchaseDate,
+           InvoiceNo,
+           PaymentMode,
+           Notes
+         )
          VALUES (?, ?, ?, ?, ?, ?)`,
         [
           supplierId,
@@ -695,14 +718,9 @@ export async function POST(request: NextRequest) {
         ]
       );
 
-    const purchaseId = purchaseResult.insertId;
+    purchaseId = purchaseResult.insertId;
 
-    // 4. Process every medicine batch and create purchase items.
-    const createdItems: {
-      stockId: number;
-      inventoryBatchCode: string;
-    }[] = [];
-
+    // 4. Update stock and insert purchase items.
     for (const item of data.items) {
       const stock = await getOrCreateStockBatch(
         connection,
@@ -711,13 +729,13 @@ export async function POST(request: NextRequest) {
 
       await connection.execute(
         `INSERT INTO purchase_items
-          (
-            PurchaseID,
-            StockID,
-            Quantity,
-            PurchaseRate,
-            Discount
-          )
+         (
+           PurchaseID,
+           StockID,
+           Quantity,
+           PurchaseRate,
+           Discount
+         )
          VALUES (?, ?, ?, ?, ?)`,
         [
           purchaseId,
@@ -734,21 +752,21 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    // 5. Commit only after all database operations succeed.
+    // 5. Commit MySQL transaction.
     await connection.commit();
 
-    return NextResponse.json(
-      {
-        message: "Purchase recorded successfully.",
-        purchaseId,
-        supplierId,
-        items: createdItems,
-      },
-      { status: 201 }
-    );
+    committed = true;
+    transactionStarted = false;
   } catch (error) {
-    if (connection) {
-      await connection.rollback();
+    if (connection && transactionStarted && !committed) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        console.error(
+          "Purchase rollback error:",
+          rollbackError
+        );
+      }
     }
 
     console.error("POST purchase error:", error);
@@ -775,4 +793,61 @@ export async function POST(request: NextRequest) {
   } finally {
     connection?.release();
   }
+
+  // 6. Record purchase activity in MongoDB.
+  // Logging occurs only after MySQL commits successfully.
+  const activityLogged = await tryLogActivity({
+    userId: session.userId,
+    role: session.role,
+    action: "CREATE_PURCHASE",
+    entityType: "PURCHASE",
+    entityId: String(purchaseId),
+
+    changes: {
+      after: {
+        supplierId,
+        invoice: data.invoice || null,
+        purchaseDate: data.purchaseDate,
+        paymentMode: data.paymentMode,
+        itemCount: data.items.length,
+        totalQuantity: data.items.reduce(
+          (sum, item) => sum + item.quantity,
+          0
+        ),
+        items: data.items.map((item, index) => ({
+          medicineId: item.medicineId,
+          batchNo: item.batchNo,
+          stockId: createdItems[index].stockId,
+          inventoryBatchCode:
+            createdItems[index].inventoryBatchCode,
+          quantityReceived: item.quantity,
+          purchaseRate: item.purchaseRate,
+          discount: item.discount,
+        })),
+      },
+    },
+  });
+
+  console.log("PURCHASE ACTIVITY DEBUG:", {
+    purchaseId,
+    supplierId,
+    activityLogged,
+  });
+
+  if (!activityLogged) {
+    console.warn(
+      "Purchase committed in MySQL, but MongoDB activity logging failed.",
+      { purchaseId }
+    );
+  }
+
+  return NextResponse.json(
+    {
+      message: "Purchase recorded successfully.",
+      purchaseId,
+      supplierId,
+      items: createdItems,
+    },
+    { status: 201 }
+  );
 }

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { pool } from "@/lib/mysql";
 import { requireRole } from "@/lib/auth";
+import { tryLogActivity } from "@/lib/activity-logger";
 
 interface ExistingMedicine extends RowDataPacket {
   MedicineID: number;
@@ -136,6 +137,22 @@ export async function PUT(
       ]
     );
 
+    await tryLogActivity({
+      userId: session.userId,
+      role: session.role,
+      action: "UPDATE_MEDICINE",
+      entityType: "MEDICINE",
+      entityId: medicineId,
+      changes: {
+        after: {
+        name: data.name,
+        categoryId: data.categoryId,
+        price: data.price,
+        reorderLevel: data.reorderLevel,
+        status: data.status,
+    },
+  },
+});
     return NextResponse.json({
       message: "Medicine updated successfully.",
     });
@@ -212,6 +229,18 @@ export async function DELETE(
          WHERE MedicineID = ?`,
         [medicineId]
       );
+      await tryLogActivity({
+        userId: session.userId,
+        role: session.role,
+        action: "DEACTIVATE_MEDICINE",
+        entityType: "MEDICINE",
+        entityId: medicineId,
+        changes: {
+          after: {
+          status: "INACTIVE",
+    },
+  },
+});
 
       return NextResponse.json({
         message:
@@ -226,6 +255,13 @@ export async function DELETE(
          WHERE MedicineID = ?`,
         [medicineId]
       );
+      await tryLogActivity({
+        userId: session.userId,
+        role: session.role,
+        action: "DELETE_MEDICINE",
+        entityType: "MEDICINE",
+        entityId: medicineId,
+});
 
       return NextResponse.json({
         message: "Medicine deleted successfully.",

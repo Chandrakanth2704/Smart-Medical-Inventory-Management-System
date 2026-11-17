@@ -1,5 +1,8 @@
+﻿
+import { connection } from "next/server";
 import { NextResponse } from "next/server";
 import type { RowDataPacket } from "mysql2/promise";
+
 import { pool } from "@/lib/mysql";
 import { requireRole } from "@/lib/auth";
 
@@ -18,6 +21,10 @@ interface InventoryRow extends RowDataPacket {
 }
 
 export async function GET() {
+  // Wait for an actual request before accessing cookies.
+  // Compatible with Next.js 16 Cache Components.
+  await connection();
+
   try {
     const session = await requireRole(["ADMIN"]);
 
